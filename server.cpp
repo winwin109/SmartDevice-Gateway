@@ -7,12 +7,20 @@
 #include "server.h"
 #include <signal.h>
 
+#include <cstddef>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+
 namespace
 {
     // 全局退出标志：信号处理器只写、主循环只读。
     // volatile sig_atomic_t 是 C 标准唯一保证可在信号处理器中安全写入的普通对象类型；
     // 单线程进程下信号处理器与主循环运行在同一线程，volatile 足以防止编译器把读取缓存到寄存器。
     volatile sig_atomic_t g_stop = 0;
+
+    // Worker 线程数：第一版固定为 4，不随配置变化。
+    constexpr std::size_t kThreadPoolWorkerCount = 4;
 
     void HandleSignal(int /*signo*/)
     {
@@ -184,9 +192,31 @@ bool TcpSer::create_socket()
 
     return true;
 }
+
+TcpSer::TcpSer(const SerConf &sc)
+    : m_sockfd(-1), m_epfd(-1), m_conf(sc)
+{
+    // 线程池必须在进入 Run()（开始处理网络消息）之前完成初始化。
+    // 队列容量复用配置 taskmax；taskmax<=0 时回退默认值，避免 ThreadPool 构造抛异常。
+    const std::size_t max_tasks =
+        sc.taskmax > 0 ? static_cast<std::size_t>(sc.taskmax) : static_cast<std::size_t>(128);
+
+    // TaskHandler 捕获 this 调用成员函数；Worker 只会在任务被提交后调用该 handler，
+    // 构造期间不会执行，因此此处捕获 this 是安全的。
+    m_thread_pool.reset(new ThreadPool(
+        kThreadPoolWorkerCount, max_tasks,
+        [this](const BusinessTask &task) { HandleDataReportTask(task); }));
+}
+
 TcpSer::~TcpSer()
 {
-    // 关闭所有仍存活的客户端连接。
+    // 1. 先停止并销毁线程池：拒绝新任务、排空已接受任务并 join 所有 Worker。
+    //    此时 Run() 已返回，epoll 主循环不会再提交新任务；reset() 内部触发
+    //    ThreadPool 析构（Stop + join），join 完成后下面的资源清理才是安全的，
+    //    避免 Worker 回调访问到已销毁的对象。
+    m_thread_pool.reset();
+
+    // 2. 关闭所有仍存活的客户端连接。
     // CloseConnection 内部会注销 epoll、按需下线设备、close 并 erase，
     // 因此这里循环取 m_connections.begin() 直到容器为空，避免遍历中 erase 引发迭代器失效。
     while (!m_connections.empty())
@@ -194,7 +224,7 @@ TcpSer::~TcpSer()
         CloseConnection(m_connections.begin()->first);
     }
 
-    // 关闭 epoll 实例与监听 socket（客户端 fd 已在上方循环中关闭）
+    // 3. 关闭 epoll 实例与监听 socket（客户端 fd 已在上方循环中关闭）
     if (m_epfd != -1)
     {
         close(m_epfd);
@@ -460,14 +490,42 @@ void TcpSer::HandleDataReport(Connection &conn, const MessageHeader &header, con
         return;
     }
 
-    // 校验通过。注意：payload 不保证以 '\0' 结尾，按字节打印十六进制，避免越界。
-    cout << "收到 DATA_REPORT，设备ID: " << header.device_id
-         << "，Payload(" << payload.size() << " 字节): ";
-    for (uint8_t byte : payload)
+    // 校验通过。构造纯数据任务提交给 Worker 线程池。
+    // BusinessTask 深拷贝 payload，独立拥有数据，不持有 Connection / fd / 网络层对象。
+    BusinessTask task;
+    task.device_id = header.device_id;
+    task.type = header.type;
+    task.payload = payload; // 深拷贝，与网络接收缓冲区解耦
+
+    if (!m_thread_pool->SubmitTask(std::move(task)))
     {
-        printf("%02x ", static_cast<unsigned int>(byte));
+        // 队列满或线程池已停止：记录日志并丢弃该条 DATA_REPORT，
+        // 不关闭连接、不阻塞 epoll 主线程、不重试。
+        cout << "DATA_REPORT 提交失败（线程池队列已满或已停止），丢弃该任务，设备ID: "
+             << header.device_id << endl;
     }
-    cout << endl;
+}
+
+void TcpSer::HandleDataReportTask(const BusinessTask &task)
+{
+    // Worker 线程执行：仅使用 BusinessTask 自带的独立数据，不访问
+    // TcpSer / DeviceManager / Connection / socket fd / epoll fd。
+    std::ostringstream oss;
+    oss << "[Worker] 处理 DATA_REPORT，设备ID: " << task.device_id
+        << "，消息类型: " << static_cast<int>(task.type)
+        << "，Payload(" << task.payload.size() << " 字节): ";
+    for (uint8_t byte : task.payload)
+    {
+        oss << std::hex << std::setfill('0') << std::setw(2)
+            << static_cast<unsigned int>(byte) << ' ';
+    }
+    oss << '\n';
+
+    // 多个 Worker 会并发调用此函数，此处用静态互斥锁串行化日志输出，
+    // 避免并发写 std::cout 导致行间交错、日志不可读（业务数据无共享可变状态）。
+    static std::mutex log_mutex;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    std::cout << oss.str() << std::flush;
 }
 
 void TcpSer::HandleHeartbeat(Connection &conn, const MessageHeader &header)
@@ -537,7 +595,7 @@ int main()
     SerConf conf;
     if (!conf.ReadConf("my.cnf"))
     {
-        exit(1);
+        return 1; // 尚未创建 TcpSer，直接返回
     }
 
     conf.PrintInfo();
@@ -546,7 +604,7 @@ int main()
     if (!ser.Ser_Init())
     {
         cout << "服务器初始化失败" << endl;
-        exit(1);
+        return 1; // 必须 return 而非 exit：让 ser 析构，join 线程池 Worker
     }
 
     cout << "服务器启动成功，正在监听 " << conf.ips << ":" << conf.port << " ..." << endl;

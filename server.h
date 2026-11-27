@@ -18,12 +18,14 @@
 // constexpr uint8_t PROTOCOL_VERSION 冲突，这里在包含 mysql 头之后清除该宏。
 #undef PROTOCOL_VERSION
 
+#include <memory>
 #include <unordered_map>
 
 // 注意：message_parser.h 会间接包含 protocol.h，必须在 #undef PROTOCOL_VERSION 之后引入，
 // 否则 mysql 头定义的 PROTOCOL_VERSION 宏会与 protocol.h 中的 constexpr 冲突。
 #include "message_parser.h"
 #include "device_manager.h"
+#include "thread_pool.h"
 
 using namespace std;
 struct SerConf
@@ -57,10 +59,7 @@ struct Connection
 class TcpSer
 {
 public:
-    TcpSer(const SerConf &sc) : m_conf(sc), m_sockfd(-1), m_epfd(-1)
-    {
-    }
-
+    TcpSer(const SerConf &sc);
     ~TcpSer();
 
     bool Ser_Init();
@@ -79,6 +78,7 @@ private:
     void HandleRegister(Connection &conn, const MessageHeader &header);
     void HandleDataReport(Connection &conn, const MessageHeader &header, const std::vector<uint8_t> &payload);
     void HandleHeartbeat(Connection &conn, const MessageHeader &header);
+    void HandleDataReportTask(const BusinessTask &task); // Worker 线程池执行的 DATA_REPORT 业务处理
 
 private:
     int m_sockfd;   // 监听套接子
@@ -86,4 +86,9 @@ private:
     SerConf m_conf; // 配置文件的信息
     DeviceManager m_device_manager;                    // 设备注册/在线状态管理
     std::unordered_map<int, Connection> m_connections; // fd -> 连接对象
+
+    // Worker 线程池：仅用于执行 DATA_REPORT 业务任务。
+    // 声明在最后（成员析构顺序为声明的逆序），并在 ~TcpSer 中显式 reset()，
+    // 保证 Worker 全部 join 退出后，再销毁其上方的网络/连接/设备资源。
+    std::unique_ptr<ThreadPool> m_thread_pool;
 };

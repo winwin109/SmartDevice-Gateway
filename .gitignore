@@ -24,6 +24,7 @@ e2e_test_client
 device_manager_test
 illegal_protocol_test_client
 thread_pool_test
+thread_pool_integration_test
 
 # 临时文件
 *.o
