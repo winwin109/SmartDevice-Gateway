@@ -205,7 +205,8 @@ TcpSer::TcpSer(const SerConf &sc)
     // 构造期间不会执行，因此此处捕获 this 是安全的。
     m_thread_pool.reset(new ThreadPool(
         kThreadPoolWorkerCount, max_tasks,
-        [this](const BusinessTask &task) { HandleDataReportTask(task); }));
+        [this](const BusinessTask &task)
+        { HandleDataReportTask(task); }));
 }
 
 TcpSer::~TcpSer()
@@ -470,6 +471,7 @@ void TcpSer::HandleRegister(Connection &conn, const MessageHeader &header)
 }
 
 void TcpSer::HandleDataReport(Connection &conn, const MessageHeader &header, const std::vector<uint8_t> &payload)
+// 校验->封装->投递
 {
     // 必须先注册，且消息 Device ID 必须等于本连接注册的 Device ID
     if (!conn.registered)
@@ -571,7 +573,6 @@ void TcpSer::CloseConnection(int fd)
 
     cout << "连接关闭, fd: " << fd << endl;
 }
-
 
 int main()
 {
