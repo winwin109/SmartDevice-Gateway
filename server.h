@@ -19,6 +19,7 @@
 #undef PROTOCOL_VERSION
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 // 注意：message_parser.h 会间接包含 protocol.h，必须在 #undef PROTOCOL_VERSION 之后引入，
@@ -26,6 +27,7 @@
 #include "message_parser.h"
 #include "device_manager.h"
 #include "thread_pool.h"
+#include "mysql_connection_pool.h"
 
 using namespace std;
 struct SerConf
@@ -45,6 +47,8 @@ struct SerConf
     int port;    // 服务器端口（int 才能完整表示 0~65535）
     int lismax;  // 监听队列大小
     int taskmax; // 任务队列大小
+    MySQLConfig database;
+    std::size_t db_max_connections = 4;
 };
 // 每个 TCP 连接一份独立状态。改造为 epoll 后，连接状态必须跨多次事件持续存在，
 // 因此将原 Run() 中的栈局部变量（parser / registered / registered_device_id）提升为常驻对象。
@@ -53,7 +57,9 @@ struct Connection
     int fd = -1;                          // 连接 socket（非阻塞）
     MessageParser parser;                  // 每连接独立的解析器（拥有自己的 recv_buffer_）
     bool registered = false;               // 该连接是否已完成设备注册
-    uint32_t registered_device_id = 0;     // 已注册的设备 ID
+    uint32_t registered_device_id = 0;     // 待确认或已注册的设备 ID
+    uint64_t registration_id = 0;         // 0 表示没有待确认请求
+    std::vector<BusinessTask> pending_reports;
 };
 
 class TcpSer
@@ -79,6 +85,20 @@ private:
     void HandleDataReport(Connection &conn, const MessageHeader &header, const std::vector<uint8_t> &payload);
     void HandleHeartbeat(Connection &conn, const MessageHeader &header);
     void HandleDataReportTask(const BusinessTask &task); // Worker 线程池执行的 DATA_REPORT 业务处理
+    void HandleRegisterTask(const BusinessTask& task);
+    void DrainRegistrationResults(bool shutting_down);
+    void ClearPendingRegistration(Connection& conn);
+    void SubmitDataReport(BusinessTask task);
+
+    struct RegistrationResult
+    {
+        uint64_t registration_id;
+        uint32_t device_id;
+        std::string first_seen;
+        const char* failure = nullptr;
+        unsigned int error_code = 0;
+        bool commit_outcome_unknown = false;
+    };
 
 private:
     int m_sockfd;   // 监听套接子
@@ -86,8 +106,16 @@ private:
     SerConf m_conf; // 配置文件的信息
     DeviceManager m_device_manager;                    // 设备注册/在线状态管理
     std::unordered_map<int, Connection> m_connections; // fd -> 连接对象
+    int m_registration_event = -1;
+    uint64_t m_next_registration_id = 0;
+    std::unordered_map<uint32_t, int> m_pending_registrations; // device ID -> fd
+    std::size_t m_pending_report_count = 0;
+    const std::size_t m_task_capacity;
+    std::mutex m_registration_mutex;
+    std::vector<RegistrationResult> m_registration_results;
+    std::unique_ptr<MySQLConnectionPool> m_db_pool;
 
-    // Worker 线程池：仅用于执行 DATA_REPORT 业务任务。
+    // Worker 线程池执行 REGISTER 和 DATA_REPORT。
     // 声明在最后（成员析构顺序为声明的逆序），并在 ~TcpSer 中显式 reset()，
     // 保证 Worker 全部 join 退出后，再销毁其上方的网络/连接/设备资源。
     std::unique_ptr<ThreadPool> m_thread_pool;

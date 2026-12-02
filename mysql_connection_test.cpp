@@ -242,6 +242,24 @@ void Run(const MySQLConfig& config, const std::string& completion_type)
     Pass(14, "compile-time copy and move checks");
     WaitForSessions(db, "0");
     Pass(15, "failed authentication and destruction left no test sessions, statements released");
+
+    {
+        MySQLConnection connection(config);
+        std::string first_seen;
+        Check(connection.RegisterDevice(44, middle, first_seen) && first_seen == middle,
+              "first registration failed or returned the wrong first_seen");
+        Pass(16, "first registration inserted the device");
+
+        Check(connection.RegisterDevice(44, late, first_seen) && first_seen == middle &&
+              connection.RegisterDevice(44, early, first_seen) && first_seen == middle,
+              "duplicate registration changed the first_seen");
+        Pass(17, "duplicate registration preserved first_seen with later and earlier timestamps");
+
+        Check(first_seen == Query(db, "SELECT first_seen FROM devices WHERE device_id = 44"),
+              "returned first_seen differs from the stored first_seen");
+        Check(statement_count() == initial_statements, "registration left prepared statements open");
+        Pass(18, "returned first_seen matches the database");
+    }
 }
 }
 

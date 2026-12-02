@@ -6,25 +6,111 @@
 
 #include "server.h"
 #include <signal.h>
+#include <sys/eventfd.h>
 
+#include <atomic>
 #include <cstddef>
+#include <ctime>
 #include <iomanip>
-#include <mutex>
 #include <sstream>
+#include <stdexcept>
 
 namespace
 {
-    // 全局退出标志：信号处理器只写、主循环只读。
-    // volatile sig_atomic_t 是 C 标准唯一保证可在信号处理器中安全写入的普通对象类型；
-    // 单线程进程下信号处理器与主循环运行在同一线程，volatile 足以防止编译器把读取缓存到寄存器。
-    volatile sig_atomic_t g_stop = 0;
+    // A process signal can be delivered to a Worker.
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    std::atomic<bool> g_stop{false};
 
     // Worker 线程数：第一版固定为 4，不随配置变化。
     constexpr std::size_t kThreadPoolWorkerCount = 4;
 
     void HandleSignal(int /*signo*/)
     {
-        g_stop = 1;
+        g_stop.store(true, std::memory_order_relaxed);
+    }
+
+    class MySQLThread
+    {
+    public:
+        MySQLThread() : ready_(mysql_thread_init() == 0) {}
+        ~MySQLThread()
+        {
+            if (ready_)
+                mysql_thread_end();
+        }
+        bool Ready() const { return ready_; }
+
+    private:
+        bool ready_;
+    };
+
+    struct MySQLLibrary
+    {
+        MySQLLibrary()
+        {
+            if (mysql_library_init(0, nullptr, nullptr) != 0)
+                throw std::runtime_error("mysql_library_init failed");
+        }
+        ~MySQLLibrary() { mysql_library_end(); }
+    };
+
+    void ReadDatabaseConfig(SerConf &conf)
+    {
+        const char *host = std::getenv("SMDV_MYSQL_HOST");
+        const char *user = std::getenv("SMDV_MYSQL_USER");
+        const char *database = std::getenv("SMDV_MYSQL_DATABASE");
+        const char *password = std::getenv("SMDV_MYSQL_PASSWORD");
+        if (!host || !*host || !user || !*user || !database || !*database || !password)
+            throw std::invalid_argument("Set SMDV_MYSQL_HOST, SMDV_MYSQL_USER, "
+                                        "SMDV_MYSQL_DATABASE and SMDV_MYSQL_PASSWORD");
+        conf.database.host = host;
+        conf.database.user = user;
+        conf.database.database = database;
+        conf.database.password = password;
+
+        const auto positive_option = [](const char *name, unsigned long fallback, unsigned long max)
+        {
+            const char *value = std::getenv(name);
+            if (!value)
+                return fallback;
+            char *end = nullptr;
+            errno = 0;
+            const auto parsed = std::strtoul(value, &end, 10);
+            if (*value < '0' || *value > '9' || *end || errno == ERANGE || parsed == 0 || parsed > max)
+                throw std::invalid_argument(std::string("Invalid value for ") + name);
+            return parsed;
+        };
+        conf.database.port = positive_option("SMDV_MYSQL_PORT", conf.database.port, 65535);
+        conf.db_max_connections =
+            positive_option("SMDV_MYSQL_MAX_CONNECTIONS", conf.db_max_connections, SIZE_MAX);
+    }
+
+    std::string UtcTimestamp(std::chrono::system_clock::time_point received_at)
+    {
+        const auto seconds = std::chrono::floor<std::chrono::seconds>(received_at);
+        const auto time = std::chrono::system_clock::to_time_t(seconds);
+        std::tm utc{};
+        char text[20];
+        if (!gmtime_r(&time, &utc) || std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &utc) != 19)
+            throw std::runtime_error("registration timestamp conversion failed");
+        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(received_at - seconds);
+        std::ostringstream formatted;
+        formatted << text << '.' << std::setfill('0') << std::setw(3) << millis.count();
+        return formatted.str();
+    }
+
+    std::string EncodeReportPayload(const std::vector<uint8_t> &payload)
+    {
+        constexpr char hex[] = "0123456789abcdef";
+        std::string json = R"({"encoding":"hex","data":")";
+        json.reserve(json.size() + payload.size() * 2 + 2);
+        for (const uint8_t byte : payload)
+        {
+            json.push_back(hex[byte >> 4]);
+            json.push_back(hex[byte & 0x0f]);
+        }
+        json += "\"}";
+        return json;
     }
 } // namespace
 
@@ -138,6 +224,28 @@ bool TcpSer::Ser_Init()
         return false;
     }
 
+    m_registration_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (m_registration_event == -1)
+    {
+        std::cerr << "eventfd 创建失败: " << strerror(errno) << '\n';
+        return false;
+    }
+    ev.events = EPOLLIN;
+    ev.data.fd = m_registration_event;
+    if (epoll_ctl(m_epfd, EPOLL_CTL_ADD, m_registration_event, &ev) == -1)
+    {
+        std::cerr << "epoll_ctl 注册 eventfd 失败: " << strerror(errno) << '\n';
+        return false;
+    }
+
+    m_db_pool = std::make_unique<MySQLConnectionPool>(m_conf.database, m_conf.db_max_connections);
+    m_thread_pool = std::make_unique<ThreadPool>(
+        kThreadPoolWorkerCount, m_task_capacity, [this](const BusinessTask &task)
+        {
+            if (task.type == MessageType::DEVICE_REGISTER)
+                HandleRegisterTask(task);
+            else
+                HandleDataReportTask(task); });
     return true;
 }
 bool TcpSer::create_socket()
@@ -194,19 +302,9 @@ bool TcpSer::create_socket()
 }
 
 TcpSer::TcpSer(const SerConf &sc)
-    : m_sockfd(-1), m_epfd(-1), m_conf(sc)
+    : m_sockfd(-1), m_epfd(-1), m_conf(sc),
+      m_task_capacity(sc.taskmax > 0 ? static_cast<std::size_t>(sc.taskmax) : 128)
 {
-    // 线程池必须在进入 Run()（开始处理网络消息）之前完成初始化。
-    // 队列容量复用配置 taskmax；taskmax<=0 时回退默认值，避免 ThreadPool 构造抛异常。
-    const std::size_t max_tasks =
-        sc.taskmax > 0 ? static_cast<std::size_t>(sc.taskmax) : static_cast<std::size_t>(128);
-
-    // TaskHandler 捕获 this 调用成员函数；Worker 只会在任务被提交后调用该 handler，
-    // 构造期间不会执行，因此此处捕获 this 是安全的。
-    m_thread_pool.reset(new ThreadPool(
-        kThreadPoolWorkerCount, max_tasks,
-        [this](const BusinessTask &task)
-        { HandleDataReportTask(task); }));
 }
 
 TcpSer::~TcpSer()
@@ -216,6 +314,14 @@ TcpSer::~TcpSer()
     //    ThreadPool 析构（Stop + join），join 完成后下面的资源清理才是安全的，
     //    避免 Worker 回调访问到已销毁的对象。
     m_thread_pool.reset();
+    DrainRegistrationResults(true);
+    if (m_db_pool)
+    {
+        m_db_pool->Stop();
+        m_db_pool.reset();
+    }
+    if (m_registration_event != -1)
+        close(m_registration_event);
 
     // 2. 关闭所有仍存活的客户端连接。
     // CloseConnection 内部会注销 epoll、按需下线设备、close 并 erase，
@@ -243,7 +349,7 @@ void TcpSer::Run()
     const int MAX_EVENTS = 128; // 事件数组大小（可用 m_conf.taskmax，但需保证 >= 1）
     struct epoll_event events[MAX_EVENTS];
 
-    while (!g_stop)
+    while (!g_stop.load(std::memory_order_relaxed))
     {
         // 1000ms 有限超时：避免信号落在「while 条件检查」与「epoll_wait 进入内核」之间的
         // TOCTOU 竞态窗口时，无限等待 -1 导致退出标志被漏掉。
@@ -257,9 +363,13 @@ void TcpSer::Run()
             cout << "epoll_wait 失败: " << strerror(errno) << endl;
             break; // 出错退出事件循环
         }
-        // nfds == 0：超时，无就绪事件，正常进入下一轮循环（重新检查 g_stop）
+        if (g_stop.load(std::memory_order_relaxed))
+            break;
+        // The timeout also picks up queued results after an unexpected notification error.
+        if (nfds == 0)
+            DrainRegistrationResults(false);
 
-        for (int i = 0; i < nfds; ++i)
+        for (int i = 0; i < nfds && !g_stop.load(std::memory_order_relaxed); ++i)
         {
             int fd = events[i].data.fd;
             uint32_t ev = events[i].events;
@@ -267,6 +377,10 @@ void TcpSer::Run()
             if (fd == m_sockfd)
             {
                 AcceptConnections(); // 监听 socket 就绪，接受所有新连接
+            }
+            else if (fd == m_registration_event)
+            {
+                DrainRegistrationResults(false);
             }
             else
             {
@@ -449,32 +563,168 @@ bool TcpSer::ProcessMessage(Connection &conn, const MessageHeader &header, const
 
 void TcpSer::HandleRegister(Connection &conn, const MessageHeader &header)
 {
-    // 一个连接只允许注册一次；重复注册直接拒绝
-    if (conn.registered)
+    if (conn.registered || conn.registration_id != 0)
     {
-        cout << "当前连接已注册设备，拒绝重复注册" << endl;
+        cout << "当前连接已注册或等待确认，拒绝重复注册" << endl;
+        return;
+    }
+    const auto *device = m_device_manager.GetDevice(header.device_id);
+    if ((device && device->online) || m_pending_registrations.count(header.device_id))
+    {
+        cout << "设备已在线或等待确认，拒绝重复注册，Device ID: " << header.device_id << endl;
         return;
     }
 
-    if (m_device_manager.RegisterDevice(header.device_id, conn.fd))
+    BusinessTask task{};
+    task.device_id = header.device_id;
+    task.type = MessageType::DEVICE_REGISTER;
+    task.registration_id = ++m_next_registration_id;
+    task.received_at = std::chrono::system_clock::now();
+    m_pending_registrations.emplace(task.device_id, conn.fd);
+    conn.registered_device_id = task.device_id;
+    conn.registration_id = task.registration_id;
+
+    try
     {
-        conn.registered = true;
-        conn.registered_device_id = header.device_id;
-        cout << "设备注册成功，Device ID: " << header.device_id << endl;
-        m_device_manager.PrintDevices(); // 注册成功后展示设备列表
+        if (m_thread_pool->SubmitTask(std::move(task)))
+            return;
     }
-    else
+    catch (const std::exception &)
     {
-        // 注册失败（如该 ID 已在线），不得覆盖已有 Socket/在线状态，也不得把 conn 标记为已注册
-        cout << "设备注册失败，Device ID: " << header.device_id << endl;
+        // The task queue can also reject insertion by throwing.
+    }
+    ClearPendingRegistration(conn);
+    cout << "REGISTER 提交失败，Device ID: " << header.device_id << endl;
+}
+
+void TcpSer::HandleRegisterTask(const BusinessTask &task)
+{
+    RegistrationResult result{task.registration_id, task.device_id, {}};
+    try
+    {
+        MySQLThread mysql;
+        if (!mysql.Ready())
+            result.failure = "mysql_thread_init";
+        else
+        {
+            auto lease = m_db_pool->Acquire(std::chrono::seconds{2});
+            if (!lease)
+                result.failure = "获取数据库连接失败";
+            else if (!lease->RegisterDevice(task.device_id, UtcTimestamp(task.received_at), result.first_seen))
+            {
+                const auto error = lease->LastError();
+                result.failure = error.operation[0] ? error.operation : "RegisterDevice";
+                result.error_code = error.code;
+                result.commit_outcome_unknown = error.commit_outcome_unknown;
+            }
+        }
+    }
+    catch (const std::exception &)
+    {
+        result.failure = "注册任务异常";
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_registration_mutex);
+        m_registration_results.push_back(std::move(result));
+    }
+
+    const uint64_t increment = 1;
+    ssize_t written;
+    do
+    {
+        written = write(m_registration_event, &increment, sizeof(increment));
+    } while (written == -1 && errno == EINTR);
+    // EAGAIN means a notification is already readable.
+    if (written == -1 && errno != EAGAIN)
+        std::cerr << "注册 eventfd 写入失败，errno=" << errno << '\n';
+}
+
+void TcpSer::DrainRegistrationResults(bool shutting_down)
+{
+    if (m_registration_event != -1)
+    {
+        uint64_t notifications;
+        ssize_t bytes;
+        do
+        {
+            bytes = read(m_registration_event, &notifications, sizeof(notifications));
+        } while (bytes == -1 && errno == EINTR);
+        if (bytes == -1 && errno != EAGAIN)
+            std::cerr << "注册 eventfd 读取失败，errno=" << errno << '\n';
+    }
+
+    std::vector<RegistrationResult> results;
+    {
+        std::lock_guard<std::mutex> lock(m_registration_mutex);
+        results.swap(m_registration_results);
+    }
+
+    for (const auto &result : results)
+    {
+        if (result.failure)
+        {
+            cout << "数据库注册失败，Device ID: " << result.device_id
+                 << "，操作: " << result.failure << "，MySQL 错误码: " << result.error_code;
+            if (result.commit_outcome_unknown)
+                cout << "，提交结果不确定";
+            cout << endl;
+        }
+
+        auto pending = m_pending_registrations.find(result.device_id);
+        auto entry = pending == m_pending_registrations.end() ? m_connections.end()
+                                                              : m_connections.find(pending->second);
+        if (entry == m_connections.end() || entry->second.registration_id != result.registration_id)
+        {
+            cout << "忽略已失效的注册结果，Device ID: " << result.device_id << endl;
+            continue;
+        }
+
+        Connection &conn = entry->second;
+        if (!result.failure && m_device_manager.RegisterDevice(result.device_id, conn.fd, result.first_seen))
+        {
+            conn.registered = true;
+            cout << "设备注册成功，Device ID: " << result.device_id
+                 << "，first_seen: " << result.first_seen << endl;
+            m_device_manager.PrintDevices();
+            if (!shutting_down)
+            {
+                for (auto &report : conn.pending_reports)
+                {
+                    report.first_seen = result.first_seen;
+                    SubmitDataReport(std::move(report));
+                }
+            }
+            else if (!conn.pending_reports.empty())
+                cout << "Gateway 停止，丢弃待确认上报，数量: " << conn.pending_reports.size() << endl;
+        }
+        else
+        {
+            if (!result.failure)
+                cout << "设备在线确认失败，Device ID: " << result.device_id << endl;
+            if (!conn.pending_reports.empty())
+                cout << "注册未确认，丢弃待确认上报，数量: " << conn.pending_reports.size() << endl;
+        }
+        ClearPendingRegistration(conn);
     }
 }
 
-void TcpSer::HandleDataReport(Connection &conn, const MessageHeader &header, const std::vector<uint8_t> &payload)
-// 校验->封装->投递
+void TcpSer::ClearPendingRegistration(Connection &conn)
 {
-    // 必须先注册，且消息 Device ID 必须等于本连接注册的 Device ID
-    if (!conn.registered)
+    if (conn.registration_id == 0)
+        return;
+    m_pending_registrations.erase(conn.registered_device_id);
+    conn.registration_id = 0;
+    m_pending_report_count -= conn.pending_reports.size();
+    // Release staging storage after confirmation, including its reserved capacity.
+    std::vector<BusinessTask>().swap(conn.pending_reports);
+}
+
+void TcpSer::HandleDataReport(Connection &conn, const MessageHeader &header, const std::vector<uint8_t> &payload)
+{
+    const auto received_at = std::chrono::system_clock::now();
+    const bool pending = conn.registration_id != 0;
+    if (!conn.registered && !pending)
     {
         cout << "当前连接未注册设备，拒绝处理 DATA_REPORT" << endl;
         return;
@@ -484,50 +734,83 @@ void TcpSer::HandleDataReport(Connection &conn, const MessageHeader &header, con
         cout << "消息 Device ID 与当前连接注册的设备不一致，拒绝处理 DATA_REPORT" << endl;
         return;
     }
-    // DeviceManager 中该设备仍在线，且 sockfd 等于当前连接
-    DeviceInfo *dev = m_device_manager.GetDevice(conn.registered_device_id);
-    if (dev == nullptr || !dev->online || dev->sockfd != conn.fd)
+    if (pending && m_pending_report_count >= m_task_capacity)
+    {
+        cout << "待确认上报暂存已满，丢弃 DATA_REPORT，设备ID: " << header.device_id << endl;
+        return;
+    }
+    BusinessTask task{header.device_id, header.type, payload};
+    task.received_at = received_at;
+    if (pending)
+    {
+        conn.pending_reports.push_back(std::move(task));
+        ++m_pending_report_count;
+        return;
+    }
+    const auto *device = m_device_manager.GetDevice(header.device_id);
+    if (!device || !device->online || device->sockfd != conn.fd)
     {
         cout << "设备状态校验失败，拒绝处理 DATA_REPORT" << endl;
         return;
     }
+    task.first_seen = device->first_seen;
+    SubmitDataReport(std::move(task));
+}
 
-    // 校验通过。构造纯数据任务提交给 Worker 线程池。
-    // BusinessTask 深拷贝 payload，独立拥有数据，不持有 Connection / fd / 网络层对象。
-    BusinessTask task;
-    task.device_id = header.device_id;
-    task.type = header.type;
-    task.payload = payload; // 深拷贝，与网络接收缓冲区解耦
-
-    if (!m_thread_pool->SubmitTask(std::move(task)))
+void TcpSer::SubmitDataReport(BusinessTask task)
+{
+    const auto device_id = task.device_id;
+    try
     {
-        // 队列满或线程池已停止：记录日志并丢弃该条 DATA_REPORT，
-        // 不关闭连接、不阻塞 epoll 主线程、不重试。
-        cout << "DATA_REPORT 提交失败（线程池队列已满或已停止），丢弃该任务，设备ID: "
-             << header.device_id << endl;
+        if (m_thread_pool->SubmitTask(std::move(task)))
+            return;
     }
+    catch (const std::exception &)
+    {
+        cout << "DATA_REPORT 入队异常，丢弃该任务，设备ID: " << device_id << endl;
+        return;
+    }
+    cout << "DATA_REPORT 提交失败（线程池队列已满或已停止），丢弃该任务，设备ID: "
+         << device_id << endl;
 }
 
 void TcpSer::HandleDataReportTask(const BusinessTask &task)
 {
-    // Worker 线程执行：仅使用 BusinessTask 自带的独立数据，不访问
-    // TcpSer / DeviceManager / Connection / socket fd / epoll fd。
-    std::ostringstream oss;
-    oss << "[Worker] 处理 DATA_REPORT，设备ID: " << task.device_id
-        << "，消息类型: " << static_cast<int>(task.type)
-        << "，Payload(" << task.payload.size() << " 字节): ";
-    for (uint8_t byte : task.payload)
+    std::ostringstream log;
+    log << "[Worker] DATA_REPORT，设备ID: " << task.device_id;
+    try
     {
-        oss << std::hex << std::setfill('0') << std::setw(2)
-            << static_cast<unsigned int>(byte) << ' ';
+        MySQLThread mysql;
+        if (!mysql.Ready())
+            log << "，mysql_thread_init 失败";
+        else
+        {
+            const auto report_time = UtcTimestamp(task.received_at);
+            const auto payload = EncodeReportPayload(task.payload);
+            auto lease = m_db_pool->Acquire(std::chrono::seconds{2});
+            if (!lease)
+                log << "，获取数据库连接失败";
+            else if (lease->SaveDeviceReport(task.device_id, task.first_seen, payload, report_time))
+                log << "，持久化成功";
+            else
+            {
+                const auto error = lease->LastError();
+                log << "，持久化失败，操作: " << error.operation
+                    << "，MySQL 错误码: " << error.code;
+                if (error.commit_outcome_unknown)
+                    log << "，提交结果不确定";
+            }
+        }
     }
-    oss << '\n';
+    catch (const std::exception &)
+    {
+        log << "，持久化任务异常";
+    }
 
-    // 多个 Worker 会并发调用此函数，此处用静态互斥锁串行化日志输出，
-    // 避免并发写 std::cout 导致行间交错、日志不可读（业务数据无共享可变状态）。
+    log << '\n';
     static std::mutex log_mutex;
     std::lock_guard<std::mutex> lock(log_mutex);
-    std::cout << oss.str() << std::flush;
+    std::cout << log.str() << std::flush;
 }
 
 void TcpSer::HandleHeartbeat(Connection &conn, const MessageHeader &header)
@@ -565,6 +848,10 @@ void TcpSer::CloseConnection(int fd)
         m_device_manager.MarkOffline(conn.registered_device_id, fd);
     }
 
+    if (!conn.pending_reports.empty())
+        cout << "连接关闭，丢弃待确认上报，数量: " << conn.pending_reports.size() << endl;
+    ClearPendingRegistration(conn);
+
     // 3. 关闭 socket
     close(fd);
 
@@ -601,15 +888,28 @@ int main()
 
     conf.PrintInfo();
 
-    TcpSer ser(conf);
-    if (!ser.Ser_Init())
+    try
     {
-        cout << "服务器初始化失败" << endl;
-        return 1; // 必须 return 而非 exit：让 ser 析构，join 线程池 Worker
+        ReadDatabaseConfig(conf);
+        MySQLLibrary library;
+        MySQLThread mysql;
+        if (!mysql.Ready())
+            throw std::runtime_error("main mysql_thread_init failed");
+
+        TcpSer ser(conf);
+        if (!ser.Ser_Init())
+        {
+            cout << "服务器初始化失败" << endl;
+            return 1;
+        }
+
+        cout << "服务器启动成功，正在监听 " << conf.ips << ":" << conf.port << " ..." << endl;
+        ser.Run();
     }
-
-    cout << "服务器启动成功，正在监听 " << conf.ips << ":" << conf.port << " ..." << endl;
-    ser.Run(); // 进入接收连接、处理消息的业务循环
-
+    catch (const std::exception &error)
+    {
+        std::cerr << "Gateway 失败: " << error.what() << '\n';
+        return 1;
+    }
     return 0;
 }

@@ -48,6 +48,10 @@ public:
     // False alone is insufficient to decide whether to retry. In autocommit
     // mode a successful write can already be committed when statement close fails.
     // This module provides no message-level idempotency.
+    // Inserts a first registration or reads an existing one. The output is
+    // updated only after the transaction commits successfully.
+    bool RegisterDevice(uint32_t device_id, const std::string& registered_at,
+                        std::string& first_seen);
     bool UpsertDevice(uint32_t device_id, const std::string& first_seen,
                       const std::string& last_seen);
     bool SaveDeviceReport(uint32_t device_id, const std::string& first_seen,
@@ -69,7 +73,7 @@ private:
     bool BeginTransaction();
     bool Commit();
     void Rollback() noexcept;
-    bool Execute(const char* sql, MYSQL_BIND* parameters);
+    bool Execute(const char* sql, MYSQL_BIND* parameters, std::string* first_seen = nullptr);
     bool RecordError(const char* operation, unsigned int code) noexcept;
 
     std::unique_ptr<MYSQL, ConnectionCloser> connection_;

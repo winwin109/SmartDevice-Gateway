@@ -1,7 +1,9 @@
 #ifndef BUSINESS_TASK_H
 #define BUSINESS_TASK_H
 
+#include <chrono>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "protocol.h"
@@ -14,6 +16,9 @@ struct BusinessTask
     uint32_t device_id;           // 设备 ID
     MessageType type;             // 消息类型
     std::vector<uint8_t> payload; // 独立持有的消息数据
+    uint64_t registration_id = 0;
+    std::chrono::system_clock::time_point received_at{};
+    std::string first_seen{};
 };
 
 #endif

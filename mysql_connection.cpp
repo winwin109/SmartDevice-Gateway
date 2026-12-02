@@ -119,8 +119,11 @@ bool MySQLConnection::RecordError(const char* operation, unsigned int code) noex
     return false;
 }
 
-bool MySQLConnection::Execute(const char* sql, MYSQL_BIND* parameters)
+bool MySQLConnection::Execute(const char* sql, MYSQL_BIND* parameters, std::string* first_seen)
 {
+    // DATETIME(3) as YYYY-MM-DD HH:MM:SS.mmm, with room for the terminator.
+    char timestamp[24]{};
+    unsigned long length = 0;
     MYSQL* connection = connection_.get();
     std::unique_ptr<MYSQL_STMT, StatementCloser> statement(
         mysql_stmt_init(connection), StatementCloser{connection, error_, reusable_});
@@ -141,8 +144,66 @@ bool MySQLConnection::Execute(const char* sql, MYSQL_BIND* parameters)
     if (mysql_stmt_execute(statement.get()) != 0)
         return fail("mysql_stmt_execute");
 
+    if (first_seen)
+    {
+        MYSQL_BIND result{};
+        result.buffer_type = MYSQL_TYPE_STRING;
+        result.buffer = timestamp;
+        result.buffer_length = sizeof(timestamp);
+        result.length = &length;
+        if (mysql_stmt_bind_result(statement.get(), &result) != 0)
+            return fail("mysql_stmt_bind_result");
+        const int status = mysql_stmt_fetch(statement.get());
+        if (status == MYSQL_NO_DATA)
+            return RecordError("registration first_seen missing", 0);
+        if (status != 0)
+            return fail("mysql_stmt_fetch");
+        if (length != sizeof(timestamp) - 1)
+            return RecordError("registration first_seen has unexpected length", 0);
+    }
+
     statement.reset();
+    if (reusable_ && first_seen)
+        first_seen->assign(timestamp, length);
     return reusable_;
+}
+
+bool MySQLConnection::RegisterDevice(uint32_t device_id, const std::string& registered_at,
+                                    std::string& first_seen)
+{
+    if (!reusable_)
+        return false;
+    error_ = {};
+
+    static constexpr char insert[] =
+        "INSERT INTO devices (device_id, first_seen, last_seen) VALUES (?, ?, ?) "
+        "ON DUPLICATE KEY UPDATE first_seen = devices.first_seen";
+    static constexpr char select[] =
+        "SELECT CAST(first_seen AS CHAR) FROM devices WHERE device_id = ?";
+    unsigned long first_length = 0;
+    unsigned long last_length = 0;
+    MYSQL_BIND insert_parameters[] = {BindDeviceId(device_id),
+                                     BindString(registered_at, first_length),
+                                     BindString(registered_at, last_length)};
+    MYSQL_BIND select_parameters[] = {BindDeviceId(device_id)};
+    std::string stored_first_seen;
+
+    try
+    {
+        if (BeginTransaction() && Execute(insert, insert_parameters) &&
+            Execute(select, select_parameters, &stored_first_seen) && Commit())
+        {
+            first_seen.swap(stored_first_seen);
+            return true;
+        }
+    }
+    catch (...)
+    {
+        Rollback();
+        throw;
+    }
+    Rollback();
+    return false;
 }
 
 bool MySQLConnection::UpsertDevice(uint32_t device_id, const std::string& first_seen,

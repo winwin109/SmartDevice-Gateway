@@ -5,14 +5,14 @@
 #include <vector>
 using namespace std;
 
-bool DeviceManager::RegisterDevice(uint32_t device_id, int sockfd)
+bool DeviceManager::RegisterDevice(uint32_t device_id, int sockfd, const std::string& first_seen)
 {
     auto it = devices_.find(device_id);
 
     // 新设备
     if (it == devices_.end())
     {
-        devices_.emplace(device_id, DeviceInfo{device_id, sockfd, true});
+        devices_.emplace(device_id, DeviceInfo{device_id, sockfd, true, first_seen});
         return true;
     }
 
@@ -24,6 +24,8 @@ bool DeviceManager::RegisterDevice(uint32_t device_id, int sockfd)
     }
 
     // 已存在但离线，允许重连
+    if (it->second.first_seen.empty())
+        it->second.first_seen = first_seen;
     it->second.sockfd = sockfd;
     it->second.online = true;
     return true;
